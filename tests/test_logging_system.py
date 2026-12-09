@@ -1,4 +1,5 @@
 import contextlib
+import asyncio
 import io
 import json
 import logging
@@ -12,7 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from sharedframework.logging_system import LoggingManager, _AsyncFileWriter
-from sharedframework import LoggingHooks, ObservableDict
+from sharedframework import LoggingHooks, ObservableDict, SharedFrameworkAPI
 from sharedframework.events import EventBus
 
 
@@ -43,6 +44,70 @@ def read_records(root):
 
 
 class LoggingTests(unittest.TestCase):
+    def test_direct_decorators_log_calls_and_preserve_classes(self):
+        with tempfile.TemporaryDirectory() as root:
+            manager = make_manager(root)
+            hooks = LoggingHooks(manager)
+
+            @manager.log_call
+            def double(value):
+                return value * 2
+
+            @hooks.call
+            class Service:
+                def __init__(self, value):
+                    if value < 0:
+                        raise ValueError("negative")
+                    self.value = value
+
+                @manager.log_call
+                def compute(self):
+                    return self.value * 2
+
+            @manager.log_call
+            async def async_double(value):
+                return value * 2
+
+            self.assertEqual(double(3), 6)
+            service = Service(4)
+            self.assertIsInstance(service, Service)
+            self.assertEqual(service.compute(), 8)
+            with self.assertRaisesRegex(ValueError, "negative"):
+                Service(-1)
+            self.assertEqual(asyncio.run(async_double(5)), 10)
+            manager.close()
+            _, records = read_records(root)
+            self.assertEqual(
+                [record["event_name"] for record in records],
+                ["call.double", "call.Service", "call.compute", "call.Service.error", "call.async_double"],
+            )
+            self.assertEqual(records[3]["error"]["type"], "ValueError")
+            self.assertTrue(all(record["args"] is None for record in records))
+
+    def test_api_supports_direct_and_configured_decorators(self):
+        with tempfile.TemporaryDirectory() as root:
+            api = SharedFrameworkAPI(root)
+            manager = api.framework.logging_manager
+            manager.configure(overrides={
+                "sinks": {
+                    "console": {"enabled": False},
+                    "file": {"enabled": True, "path": "logs/app.log"},
+                },
+            })
+
+            @api.log_call
+            def direct():
+                return 1
+
+            @api.log_call(event_name="custom")
+            def configured():
+                return 2
+
+            self.assertEqual((direct(), configured()), (1, 2))
+            manager.close()
+            _, records = read_records(root)
+            self.assertEqual([r["event_name"] for r in records], ["call.direct", "custom"])
+
     def test_daily_rotation_uses_record_date(self):
         with tempfile.TemporaryDirectory() as root:
             manager = make_manager(root)

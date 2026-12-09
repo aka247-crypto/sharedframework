@@ -10,9 +10,9 @@ class LoggingHooks:
         self.manager = manager
         self._subscriptions: List[Callable[[], None]] = []
 
-    def call(self, **options: Any):
+    def call(self, func: Optional[Callable] = None, **options: Any):
         """Return the manager's synchronous/asynchronous call decorator."""
-        return self.manager.log_call(**options)
+        return self.manager.log_call(func, **options)
 
     def watch_state(
         self,
