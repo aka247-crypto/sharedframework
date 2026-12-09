@@ -279,6 +279,49 @@ print(len(recent))
 
 By default, normal and production profiles keep args/return capture off. Developer and kitchen_sink profiles enable richer call metadata.
 
+### Simple call logging to a file
+
+```python
+from pathlib import Path
+from sharedframework import LoggingManager
+
+with LoggingManager(
+    workspace_root=Path.cwd(),
+    event_bus=None,
+    config={"sinks": {
+        "console": {"enabled": False},
+        "file": {"enabled": True, "path": "logs/app.log"},
+    }},
+) as logs:
+    @logs.log_call
+    def double(value):
+        return value * 2
+
+    @logs.log_call
+    class Service:
+        def __init__(self, value):
+            self.value = value
+
+        @logs.log_call
+        def compute(self):
+            return double(self.value)
+
+    Service(3).compute()
+```
+
+`@logs.log_call`, `@hooks.call`, and `@api.log_call` also accept parentheses
+and options, as in the examples below. They log successful calls and exceptions
+(which are re-raised), including calls to async functions. Decorating a class
+wraps its `__init__` in place, preserving the class; decorate methods separately.
+It logs initialization, not failures in `__new__` or a custom metaclass
+`__call__`. Generator bodies execute after the decorator logs the call.
+
+The file sink is disabled by default; enable it as shown. Records are subject
+to configured levels and filters. File writes are asynchronous, so call
+`logs.flush()` to wait for them or `logs.close()` at shutdown (the context
+manager above closes automatically). Arguments and return values are excluded
+by default; enable them only when their contents are safe to log.
+
 ### FastAPI, Python, and browser logging
 
 The file sink queues writes on a background thread. Files rotate by the record's

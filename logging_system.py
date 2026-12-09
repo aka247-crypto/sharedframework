@@ -766,6 +766,7 @@ class LoggingManager:
 
     def log_call(
         self,
+        func: Optional[Callable] = None,
         *,
         event_name: Optional[str] = None,
         level: str = "INFO",
@@ -784,18 +785,20 @@ class LoggingManager:
         txn_id: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
     ):
-        """Decorator for logging function/method calls via the logging event pipeline."""
+        """Log calls to a function, method, or class initializer."""
 
-        def decorator(func: Callable):
-            func_name = f"{func.__module__}.{func.__qualname__}"
-            event_label = event_name or f"call.{func.__name__}"
+        def decorator(target: Callable):
+            is_class = inspect.isclass(target)
+            wrapped = target.__init__ if is_class else target
+            func_name = f"{target.__module__}.{target.__qualname__}"
+            event_label = event_name or f"call.{target.__name__}"
 
-            if inspect.iscoroutinefunction(func):
+            if inspect.iscoroutinefunction(wrapped):
 
-                @functools.wraps(func)
+                @functools.wraps(wrapped)
                 async def async_wrapper(*args: Any, **kwargs: Any):
                     return await self._invoke_logged_async(
-                        func,
+                        wrapped,
                         args,
                         kwargs,
                         func_name=func_name,
@@ -819,10 +822,10 @@ class LoggingManager:
 
                 return async_wrapper
 
-            @functools.wraps(func)
+            @functools.wraps(wrapped)
             def sync_wrapper(*args: Any, **kwargs: Any):
                 return self._invoke_logged_sync(
-                    func,
+                    wrapped,
                     args,
                     kwargs,
                     func_name=func_name,
@@ -844,9 +847,12 @@ class LoggingManager:
                     context=context,
                 )
 
+            if is_class:
+                target.__init__ = sync_wrapper
+                return target
             return sync_wrapper
 
-        return decorator
+        return decorator(func) if func is not None else decorator
 
     def _invoke_logged_sync(
         self,

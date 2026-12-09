@@ -237,6 +237,7 @@ class SharedFrameworkAPI:
 
     def log_call(
         self,
+        func: Optional[Callable] = None,
         *,
         event_name: Optional[str] = None,
         level: str = "INFO",
@@ -255,8 +256,9 @@ class SharedFrameworkAPI:
         txn_id: Optional[str] = None,
         context: Optional[Dict[str, Any]] = None,
     ):
-        """Decorator factory for logging wrapped function calls through the event-driven logging system."""
+        """Log function, method, or class initializer calls."""
         return self.framework.logging_manager.log_call(
+            func,
             event_name=event_name,
             level=level,
             category=category,
