@@ -438,35 +438,44 @@ memory. Shutdown should stop producers before closing the manager.
 
 ### State and event hooks
 
-`LoggingHooks` provides removable subscriptions and delegates call decoration to
-the existing logger. State changes use DEBUG level and only include value
-previews if `context.include_state_values` is enabled.
+`LoggingHooks` provides opt-in, removable subscriptions to observable state and
+the event bus. This complete example writes both types of record to a file:
 
 ```python
-from sharedframework import LoggingHooks, ObservableDict
+from pathlib import Path
+from sharedframework import LoggingHooks, LoggingManager, ObservableDict
 from sharedframework.events import EventBus
 
 state = ObservableDict()
 bus = EventBus()
-hooks = LoggingHooks(logs)
+with LoggingManager(
+    workspace_root=Path.cwd(),
+    event_bus=bus,
+    config={
+        "level": "DEBUG",
+        "sinks": {
+            "console": {"enabled": False},
+            "file": {"enabled": True, "level": "DEBUG", "path": "logs/app.log"},
+        },
+    },
+) as logs, LoggingHooks(logs) as hooks:
+    unwatch_state = hooks.watch_state(state, key="status")
+    hooks.watch_events(bus, "orders")  # payloads are excluded by default
 
-unwatch_state = hooks.watch_state(state, key="status")
-hooks.watch_events(bus, "orders")  # payloads are excluded by default
+    state["status"] = "ready"
+    bus.emit("created", path="orders")
 
-@hooks.call(event_name="order.compute")
-def compute_order(value):
-    return value * 2
-
-state["status"] = "ready"
-bus.emit("created", path="orders")
-compute_order(5)
-
-unwatch_state()  # optional; removes just this subscription
-hooks.close()    # removes all remaining subscriptions
+    unwatch_state()  # optional; stop watching just this state
+# hooks detach before logs closes and drains the file writer
 ```
 
+The records are written to `logs/YYYY_MM_DD_app.log`. State changes use DEBUG
+level and only include value previews if `context.include_state_values` is
+enabled. Omit `key` to watch all state changes; use `event_type` or
+`event_name` to filter subscriptions.
+
 Set `include_payload=True` on `watch_events` only when payloads are safe to
-log. Remove hooks before closing the manager. `SharedFramework` already attaches
+log. `SharedFramework` already attaches
 its own state-change listener, so adding another for the same state will produce
 duplicate records.
 
