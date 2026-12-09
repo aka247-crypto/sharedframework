@@ -279,6 +279,154 @@ print(len(recent))
 
 By default, normal and production profiles keep args/return capture off. Developer and kitchen_sink profiles enable richer call metadata.
 
+### FastAPI, Python, and browser logging
+
+The file sink queues writes on a background thread. Files rotate by the record's
+local date: `logs/app.log` becomes `logs/YYYY_MM_DD_app.log`, with one JSON
+record per line by default. Independent processes writing the same file use an
+advisory lock; all writers must use this sink and a filesystem that supports
+the platform's file locks. Old files are not automatically removed. The console,
+in-memory buffer, custom sinks, and event callbacks still run synchronously.
+
+For example, install FastAPI and Uvicorn in your application and create the
+manager inside each worker (do not create it before forking or use Gunicorn
+preloading):
+
+```python
+# main.py -- replace my_app.auth with your application's authentication
+import asyncio
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from my_app.auth import require_authenticated_user
+from sharedframework import LoggingManager
+from sharedframework.events import EventBus
+from sharedframework.fastapi_logging import create_browser_log_router
+
+
+def create_app():
+    logs = LoggingManager(
+        workspace_root=Path(__file__).resolve().parent,
+        event_bus=EventBus(),
+        config={
+            "level": "DEBUG",
+            "sinks": {
+                "console": {"enabled": False},
+                "file": {"enabled": True, "level": "DEBUG", "path": "logs/app.log"},
+            },
+        },
+    )
+
+    @asynccontextmanager
+    async def lifespan(app):
+        # Capture root Python logging and Uvicorn, including access logs.
+        # Replace existing handlers to avoid duplicate stream capture.
+        logs.capture_python_logging(replace_handlers=True)
+        # Capture uncaught exceptions written to stderr. Enable stdout only
+        # if you also want every print() written by this process.
+        logs.capture_standard_streams(stdout=False, stderr=True)
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(logs.close)
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(create_browser_log_router(
+        logs, dependencies=[require_authenticated_user]
+    ))
+    app.state.logs = logs
+    return app
+```
+
+Run `uvicorn main:create_app --factory`. Logs emitted before the lifespan starts
+or after it finishes are not captured. To capture only named Python loggers, pass for example
+`logger_names=("my_app", "uvicorn", "uvicorn.access")` to
+`capture_python_logging`. Uvicorn's normal logging configuration must be in
+place before attaching the hooks. `replace_handlers=True` temporarily removes
+the selected loggers' existing handlers, including file handlers; `close()`
+restores them and the original levels and propagation. Without replacement,
+output written through captured streams can be recorded twice.
+Stream capture intercepts Python text writes, not subprocess output or direct
+file-descriptor/binary writes. Handled exceptions must be explicitly logged.
+
+Copy `browser_logging.js` into the Vue frontend (or import it from a shared
+monorepo path) and install it before mounting:
+
+```js
+import { createApp } from "vue"
+import App from "./App.vue"
+import { installBrowserLogging } from "./browser_logging.js"
+
+const app = createApp(App)
+const stopLogging = installBrowserLogging({ app, endpoint: "/api/client-logs" })
+app.mount("#app")
+// Call stopLogging() when disposing the app or replacing it during hot reload.
+```
+
+This captures `console.debug/log/info/warn/error`, Vue errors, window errors,
+and unhandled promise rejections. Requests use same-origin credentials; proxy
+`/api` to FastAPI or explicitly adapt transport and CORS for another origin.
+Delivery is best-effort, including during page unload. Failures are reported to
+the original browser console without recursively generating log requests.
+
+For a complete local demonstration, see `examples/logging_example.py`,
+`examples/vue_logging_example.js`, and `examples/vite.config.js`. Run the
+backend command in the Python example's docstring; copy the Vue example and
+`browser_logging.js` into an existing Vue 3/Vite project's `src/`, merge the
+example proxy into its Vite configuration, and start Vite. Its local-only
+authorization check is for demonstration, not production authentication.
+
+**Secure the ingestion route** with application-provided authorization
+dependencies, CSRF protection when using cookies, rate limits, and a request
+body-size limit at the proxy/server. Browser events are untrusted; never expose
+the endpoint without appropriate controls. The optional `transform` callback
+can redact or discard browser entries before sending. Structured key redaction
+does not sanitize free-form console messages, tracebacks, state previews, or
+event payloads: avoid secrets and personal data in all of them.
+
+`flush()` waits for queued file writes and raises if any failed; `close()`
+restores capture hooks and drains the writer. Use `await asyncio.to_thread(...)`
+for these blocking lifecycle operations in an async application. Write failures
+also appear on the original stderr. A successful `emit()` or HTTP 204 means the
+record was accepted, not that it was persisted. The queue is in memory and
+unbounded; crashes can lose pending records and sustained overload can exhaust
+memory. Shutdown should stop producers before closing the manager.
+
+### State and event hooks
+
+`LoggingHooks` provides removable subscriptions and delegates call decoration to
+the existing logger. State changes use DEBUG level and only include value
+previews if `context.include_state_values` is enabled.
+
+```python
+from sharedframework import LoggingHooks, ObservableDict
+from sharedframework.events import EventBus
+
+state = ObservableDict()
+bus = EventBus()
+hooks = LoggingHooks(logs)
+
+unwatch_state = hooks.watch_state(state, key="status")
+hooks.watch_events(bus, "orders")  # payloads are excluded by default
+
+@hooks.call(event_name="order.compute")
+def compute_order(value):
+    return value * 2
+
+state["status"] = "ready"
+bus.emit("created", path="orders")
+compute_order(5)
+
+unwatch_state()  # optional; removes just this subscription
+hooks.close()    # removes all remaining subscriptions
+```
+
+Set `include_payload=True` on `watch_events` only when payloads are safe to
+log. Remove hooks before closing the manager. `SharedFramework` already attaches
+its own state-change listener, so adding another for the same state will produce
+duplicate records.
+
 ---
 
 ## 7) Bootstrap + Register in Workspace Graph

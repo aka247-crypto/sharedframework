@@ -93,7 +93,7 @@ class EventBus:
             return ["*"]
         normalized = list(path)
         candidates = ["/".join(normalized), "/".join(normalized[:-1]), normalized[0] if normalized else "*"]
-        return [item for item in candidates if item]
+        return list(dict.fromkeys(item for item in candidates if item))
 
     def bubble(self, event_name: str, payload: Optional[Dict[str, Any]] = None, *, source: Any = None, path: PathLike = (), meta: Optional[Dict[str, Any]] = None):
         return self.emit(event_name, payload=payload, path=path, source=source, meta=meta)

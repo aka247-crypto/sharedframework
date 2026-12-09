@@ -1,14 +1,21 @@
 from __future__ import annotations
 
+import atexit
 import contextlib
 import contextvars
+import errno
 import functools
 import fnmatch
 import inspect
 import json
+import logging
 import os
+import queue
 import re
+import sys
+import threading
 import time
+import traceback
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -174,6 +181,193 @@ class InMemoryLogBuffer:
         return self.records[-limit:]
 
 
+@contextlib.contextmanager
+def _process_file_lock(path: Path):
+    with path.open("a+b") as lock_file:
+        if os.name == "nt":
+            import msvcrt
+
+            lock_file.seek(0)
+            if not lock_file.read(1):
+                lock_file.write(b"\0")
+                lock_file.flush()
+            while True:
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+class _AsyncFileWriter:
+    def __init__(self):
+        self._pid = os.getpid()
+        self._queue = queue.Queue()
+        self._lock = threading.Lock()
+        self._errors: List[Exception] = []
+        self._closed = False
+        self._thread = threading.Thread(target=self._run, name="framework-log-writer", daemon=True)
+        self._thread.start()
+        atexit.register(self._shutdown)
+
+    def _shutdown(self):
+        if os.getpid() == self._pid:
+            self.close()
+
+    def _check_process(self):
+        if os.getpid() != self._pid:
+            raise RuntimeError("Create a new LoggingManager after forking a process")
+
+    def submit(self, path: Path, line: str, retry: Dict[str, Any]):
+        self._check_process()
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("LoggingManager is closed")
+            self._queue.put((path, line, dict(retry)))
+
+    def _run(self):
+        while True:
+            item = self._queue.get()
+            try:
+                if item is None:
+                    return
+                path, line, retry = item
+                self._write(path, line, retry)
+            except Exception as exc:
+                with self._lock:
+                    self._errors.append(exc)
+                print(f"Logging file sink failed: {exc}", file=sys.__stderr__)
+            finally:
+                self._queue.task_done()
+
+    @staticmethod
+    def _write(path: Path, line: str, retry: Dict[str, Any]):
+        max_attempts = max(1, int(retry.get("max_attempts", 1)))
+        backoff = max(0, int(retry.get("initial_backoff_ms", 0)))
+        multiplier = max(1.0, float(retry.get("multiplier", 2.0)))
+        max_backoff = max(0, int(retry.get("max_backoff_ms", 250)))
+        for attempt in range(max_attempts):
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                lock_path = path.parent / f".{path.name}.lock"
+                with _process_file_lock(lock_path):
+                    with path.open("a", encoding="utf-8") as handle:
+                        handle.write(line + os.linesep)
+                return
+            except OSError:
+                if attempt + 1 == max_attempts:
+                    raise
+                if backoff:
+                    time.sleep(backoff / 1000.0)
+                    backoff = min(int(backoff * multiplier), max_backoff)
+
+    def flush(self):
+        self._check_process()
+        self._queue.join()
+        with self._lock:
+            if self._errors:
+                error = self._errors.pop(0)
+                self._errors.clear()
+                raise RuntimeError("One or more log file writes failed") from error
+
+    def close(self):
+        self._check_process()
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                self._queue.put(None)
+        self._thread.join()
+        atexit.unregister(self._shutdown)
+        self.flush()
+
+
+class _PythonLoggingHandler(logging.Handler):
+    def __init__(self, manager: "LoggingManager"):
+        super().__init__()
+        self.manager = manager
+
+    def emit(self, record: logging.LogRecord):
+        if _log_suppression_depth_var.get():
+            return
+        if record.levelno >= logging.CRITICAL:
+            level = "CRITICAL"
+        elif record.levelno >= logging.ERROR:
+            level = "ERROR"
+        elif record.levelno >= logging.WARNING:
+            level = "WARNING"
+        elif record.levelno >= logging.INFO:
+            level = "INFO"
+        else:
+            level = "DEBUG"
+        error = None
+        if record.exc_info:
+            error = {"traceback": "".join(traceback.format_exception(*record.exc_info))}
+        self.manager.emit(
+            event_name=f"python.{record.name}",
+            level=level,
+            message=record.getMessage(),
+            dispatcher="python_logging",
+            source={"module": record.module, "function": record.funcName, "line": record.lineno},
+            error_info=error,
+        )
+
+
+class _CapturedStream:
+    def __init__(self, manager: "LoggingManager", stream: Any, name: str):
+        self.manager = manager
+        self.stream = stream
+        self.name = name
+        self._pending = ""
+        self._lock = threading.RLock()
+
+    def write(self, text: str):
+        with self._lock:
+            result = self.stream.write(text)
+            if _log_suppression_depth_var.get() or not text:
+                return result
+            self._pending += text
+            lines = self._pending.split("\n")
+            self._pending = lines.pop()
+            for line in lines:
+                self._emit(line.rstrip("\r"))
+            return result
+
+    def _emit(self, line: str):
+        if line:
+            self.manager.emit(
+                event_name=f"python.{self.name}",
+                level="ERROR" if self.name == "stderr" else "INFO",
+                message=line,
+                dispatcher="standard_stream",
+            )
+
+    def flush(self):
+        with self._lock:
+            self.stream.flush()
+            if self._pending and not _log_suppression_depth_var.get():
+                line, self._pending = self._pending, ""
+                self._emit(line)
+
+    def __getattr__(self, name: str):
+        return getattr(self.stream, name)
+
+
 def _deep_merge(base: Dict[str, Any], override: Dict[str, Any]) -> Dict[str, Any]:
     result = dict(base)
     for key, value in override.items():
@@ -221,9 +415,90 @@ class LoggingManager:
 
         max_bytes = int(self._config.get("buffer", {}).get("max_bytes", 5 * 1024 * 1024))
         self._buffer = InMemoryLogBuffer(max_bytes=max_bytes)
+        self._buffer_lock = threading.RLock()
+        self._writer_lock = threading.Lock()
+        self._writer: Optional[_AsyncFileWriter] = None
+        self._pid = os.getpid()
+        self._closed = False
+        self._logging_handlers: List[tuple[logging.Logger, logging.Handler, int, bool, list]] = []
+        self._captured_streams: Dict[str, Any] = {}
 
     def get_config(self) -> Dict[str, Any]:
         return self._config
+
+    def capture_python_logging(
+        self,
+        logger_names: Iterable[str] = ("", "uvicorn", "uvicorn.access"),
+        *,
+        level: int = logging.DEBUG,
+        replace_handlers: bool = False,
+    ) -> None:
+        """Attach Python logging handlers, including Uvicorn's non-propagating loggers."""
+        if os.getpid() != self._pid or self._closed:
+            raise RuntimeError("LoggingManager is closed or belongs to another process")
+        for name in dict.fromkeys(logger_names):
+            logger = logging.getLogger(name)
+            if any(item[0] is logger for item in self._logging_handlers):
+                continue
+            handler = _PythonLoggingHandler(self)
+            previous_handlers = list(logger.handlers) if replace_handlers else []
+            old_level, old_propagate = logger.level, logger.propagate
+            for old_handler in previous_handlers:
+                logger.removeHandler(old_handler)
+            logger.setLevel(level)
+            if name:
+                logger.propagate = False
+            logger.addHandler(handler)
+            self._logging_handlers.append((logger, handler, old_level, old_propagate, previous_handlers))
+
+    def capture_standard_streams(self, *, stdout: bool = True, stderr: bool = True) -> None:
+        """Tee selected Python streams into the logger until close()."""
+        if os.getpid() != self._pid or self._closed:
+            raise RuntimeError("LoggingManager is closed or belongs to another process")
+        for name, enabled in (("stdout", stdout), ("stderr", stderr)):
+            if enabled and name not in self._captured_streams:
+                captured = _CapturedStream(self, getattr(sys, name), name)
+                self._captured_streams[name] = captured
+                setattr(sys, name, captured)
+
+    def flush(self) -> None:
+        """Wait for queued file writes and raise if any failed."""
+        if os.getpid() != self._pid:
+            raise RuntimeError("Create a new LoggingManager after forking a process")
+        for stream in self._captured_streams.values():
+            stream.flush()
+        with self._writer_lock:
+            writer = self._writer
+        if writer is not None:
+            writer.flush()
+
+    def close(self) -> None:
+        """Restore capture hooks, drain the writer, and report file errors."""
+        if os.getpid() != self._pid:
+            raise RuntimeError("Create a new LoggingManager after forking a process")
+        for name, stream in list(self._captured_streams.items()):
+            stream.flush()
+            if getattr(sys, name) is stream:
+                setattr(sys, name, stream.stream)
+        self._captured_streams.clear()
+        for logger, handler, level, propagate, old_handlers in self._logging_handlers:
+            logger.removeHandler(handler)
+            logger.setLevel(level)
+            logger.propagate = propagate
+            for old_handler in old_handlers:
+                logger.addHandler(old_handler)
+        self._logging_handlers.clear()
+        with self._writer_lock:
+            self._closed = True
+            writer = self._writer
+        if writer is not None:
+            writer.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, exc_traceback):
+        self.close()
 
     def configure(self, *, profile: Optional[str] = None, level: Optional[str] = None, overrides: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if overrides:
@@ -369,7 +644,8 @@ class LoggingManager:
         _log_context_var.set(current)
 
     def get_buffer(self, limit: int = 200) -> List[Dict[str, Any]]:
-        return self._buffer.snapshot(limit=limit)
+        with self._buffer_lock:
+            return self._buffer.snapshot(limit=limit)
 
     def emit(
         self,
@@ -393,6 +669,10 @@ class LoggingManager:
         state_info: Optional[Dict[str, Any]] = None,
         error_info: Optional[Dict[str, Any]] = None,
     ) -> str:
+        if os.getpid() != self._pid:
+            raise RuntimeError("Create a new LoggingManager after forking a process")
+        if self._closed:
+            raise RuntimeError("LoggingManager is closed")
         if not self._config.get("enabled", True):
             return ""
 
@@ -458,7 +738,8 @@ class LoggingManager:
             return log_id
 
         if self._config.get("buffer", {}).get("enabled", True):
-            self._buffer.append(record)
+            with self._buffer_lock:
+                self._buffer.append(record)
 
         self._route(record)
         self._emit_log_event(record)
@@ -892,6 +1173,7 @@ class LoggingManager:
 
         file_cfg = sinks_cfg.get("file", {})
         if file_cfg.get("enabled", False) and _level_allowed(record["level"], file_cfg.get("level", "DEBUG")):
+            record["routing"]["targets"] = targets + ["file"]
             if self._file_sink(record, file_cfg):
                 targets.append("file")
 
@@ -920,7 +1202,8 @@ class LoggingManager:
         path = Path(file_cfg.get("path", "logs/framework.log"))
         if not path.is_absolute():
             path = self.workspace_root / path
-        path.parent.mkdir(parents=True, exist_ok=True)
+        date = record["timestamp"][:10].replace("-", "_")
+        path = path.with_name(f"{date}_{path.stem}.log")
 
         as_json = bool(file_cfg.get("json", True))
         line = (
@@ -929,32 +1212,15 @@ class LoggingManager:
             else f"[{record['timestamp']}] {record['level']} {record['event_name']} {record.get('message')}"
         )
 
-        retry_cfg = file_cfg.get("retry", {})
-        max_attempts = max(1, int(retry_cfg.get("max_attempts", 1)))
-        backoff_ms = max(0, int(retry_cfg.get("initial_backoff_ms", 0)))
-        multiplier = max(1.0, float(retry_cfg.get("multiplier", 2.0)))
-        max_backoff_ms = max(0, int(retry_cfg.get("max_backoff_ms", 250)))
-
-        with self._suppressed_logging():
-            last_error: Optional[OSError] = None
-            current_backoff = backoff_ms
-            for attempt in range(1, max_attempts + 1):
-                try:
-                    with path.open("a", encoding="utf-8") as handle:
-                        handle.write(line + os.linesep)
-                    return True
-                except OSError as exc:
-                    last_error = exc
-                    if attempt >= max_attempts:
-                        break
-                    if current_backoff > 0:
-                        time.sleep(current_backoff / 1000.0)
-                        current_backoff = min(int(current_backoff * multiplier), max_backoff_ms)
-
-            # Rotation/permissions/transient FS errors must not break app execution.
-            error_name = type(last_error).__name__ if last_error else "OSError"
-            record["routing"]["drop_reason"] = f"file_sink_error:{error_name}:attempts={max_attempts}"
-            return False
+        if os.getpid() != self._pid:
+            raise RuntimeError("Create a new LoggingManager after forking a process")
+        with self._writer_lock:
+            if self._closed:
+                raise RuntimeError("LoggingManager is closed")
+            if self._writer is None:
+                self._writer = _AsyncFileWriter()
+            self._writer.submit(path, line, file_cfg.get("retry", {}))
+        return True
 
     def _emit_log_event(self, record: Dict[str, Any]) -> None:
         with self._suppressed_logging():

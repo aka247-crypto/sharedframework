@@ -14,6 +14,7 @@ from .bootstrap import ProjectBootstrapConfig, SharedFrameworkBootstrapper, boot
 from .regex_builder import synthesize_regex, regex_from_examples
 from .json_shape import build_shape, build_merged_shape
 from .logging_system import LoggingManager, default_logging_config
+from .logging_hooks import LoggingHooks
 
 __all__ = [
     "ObservableStateMixin",
@@ -46,5 +47,6 @@ __all__ = [
     "build_shape",
     "build_merged_shape",
     "LoggingManager",
+    "LoggingHooks",
     "default_logging_config",
 ]
